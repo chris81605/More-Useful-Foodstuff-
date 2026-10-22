@@ -77,7 +77,8 @@
         stressIncrease:{label:'增加壓力',apply:v=>statChange.stress(v),sign:1},
         traumaRelief:{label:'緩解創傷',apply:v=>statChange.trauma(-v),sign:-1},
         intoxication:{label:'增加醉酒',apply:v=>statChange.drunk(v),sign:1},
-        arousalIncrease:{label:'增加興奮',apply:v=>statChange.arousal(v),sign:1}
+        arousalIncrease:{label:'增加興奮',apply:v=>statChange.arousal(v),sign:1},
+        arousalRelief:{label:'降低興奮',apply:v=>statChange.arousal(-v),sign:-1}
     });
     // 數值換算依原版 stat-changes.js；不改變 Handler 的傳參或效果計算。
     const PARAM_HELP = Object.freeze({
@@ -86,7 +87,8 @@
         stressIncrease: ['每 1 點通常增加 40 點壓力（上限 10000 時約 0.4%）。', '醉酒時每點可能降為 10～30 點，取決於目前醉酒值。例：5 點通常增加 200 點。建議 1～10。'],
         traumaRelief: ['每 1 點基本降低 1.5 點創傷，並依自控程度乘以 1～2 倍。', '一般約降低 1.5～3 點；在醫院或精神病院且非戰鬥時，再加倍。例：30 點約降低 45～90 點。建議 5～40。'],
         intoxication: ['每 1 點增加「設定值 × 醉酒敏感度」的醉酒值。', '原版一瓶酒的基準是 60 點。植物愛好者特質會使正向醉酒效果再乘 1.5；醉酒超過上限時，原版可能將溢出轉為疲勞與創傷。建議 10～60。'],
-        arousalIncrease: ['每 1 點基準增加 1 點興奮值，並受角色特質、春藥與體溫等倍率影響。', '例：100 點在無額外倍率時增加約 100 點興奮；實際變化可能不同。建議 25～200。']
+        arousalIncrease: ['每 1 點基準增加 1 點興奮值，並受角色特質、春藥與體溫等倍率影響。', '例：100 點在無額外倍率時增加約 100 點興奮；實際變化可能不同。建議 25～200。'],
+        arousalRelief: ['每 1 點以原版 statChange.arousal 的負值參數降低興奮，實際變化依原版計算。', '例：設定 100 點時會傳入 -100；若興奮已降至 0，則不再套用。建議 25～200。']
     });
     const INTAKE_HELP = ['每 1 點占用每小時 100 點攝取額度的 1%。', '例：10 點可連續食用 10 次；40 點可食用 2 次，剩下 20 點。每筆占用在遊戲時間經過 60 分鐘後一次釋放，消化條的下降不會提前返還額度。'];
     const EFFECT_STAT = Object.freeze({
@@ -95,7 +97,8 @@
         stressIncrease: {stat: 'stress', direction: 1},
         traumaRelief: {stat: 'trauma', direction: -1},
         intoxication: {stat: 'drunk', direction: 1, hardStop: true},
-        arousalIncrease: {stat: 'arousal', direction: 1}
+        arousalIncrease: {stat: 'arousal', direction: 1},
+        arousalRelief: {stat: 'arousal', direction: -1}
     });
 
     // 擴充處理器與內建處理器分離；不修改原版資料或預設效果。
@@ -529,7 +532,8 @@
         stressIncrease: [25, 50],
         traumaRelief: [334, 667],
         intoxication: [100, 200],
-        arousalIncrease: [1000, 2000]
+        arousalIncrease: [1000, 2000],
+        arousalRelief: [1000, 2000]
     });
     function describe(effect){
         const handler=getHandler(effect[0]),amount=effect[1]?.amount;
@@ -648,6 +652,7 @@
         if (keys.has('traumaRelief')) sensations.push('心裡似乎舒服了一點');
         if (keys.has('intoxication')) sensations.push('感到一陣酒意湧上來');
         if (keys.has('arousalIncrease')) sensations.push('身體漸漸有些燥熱');
+        if (keys.has('arousalRelief')) sensations.push('身體逐漸冷靜下來');
         if (keys.has('stressIncrease')) sensations.push('卻覺得有點不舒服');
         return `你${action}了${name}${sensations.length ? '，' + sensations.join('，') : ''}。`;
     }
