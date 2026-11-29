@@ -463,10 +463,10 @@
     // 讀取時組合：類型預設 → 玩家類型覆寫 → 特殊規則 → 玩家物品覆寫。
     // 所有合併均在副本上進行，不回寫原版或模組預設。
     function resolveFoodConfig(id, includeItemOverrides = true) {
-        const base=defaults(id); if (!base) return null;
+        const baseType=defaultType(id); if (!baseType) return null;
         const vars=state();
         const patch=includeItemOverrides && obj(vars?.[KEY]?.[id]) ? vars[KEY][id] : {};
-        const type=typeof patch.type==='string'&&TYPES[patch.type]?patch.type:base.type;
+        const type=typeof patch.type==='string'&&TYPES[patch.type]?patch.type:baseType;
         const typePatch=vars?.[TYPE_KEY]?.[type];
         const effects=copy(TYPES[type].effects);
         applyRegisteredDefaults(id,window.setup.foodstuff[id],type,effects);
@@ -481,6 +481,7 @@
     // 與「沒有個別覆寫」時的實際配置比較；類型覆寫仍視為繼承設定。
     // 曾經編輯但最後恢復相同結果的項目不標記，避免留下無意義的提示。
     function isFoodCustomized(id, currentConfig) {
+        if (!obj(state()?.[KEY]?.[id])) return false;
         const inherited = resolveFoodConfig(id, false);
         if (!inherited || !currentConfig) return false;
         if (currentConfig.type !== inherited.type ||
@@ -603,13 +604,14 @@
         if (!Number.isFinite(now)) return {valid:false, used:0, fullness:0, remaining:0, active:[], nextRecovery:0};
         const history = Array.isArray(vars?.[INTAKE_KEY]) ? vars[INTAKE_KEY] : [];
         // 忽略時間回退造成的未來紀錄，避免永久占用額度。
+        const duration = digestionSeconds(vars);
         const active = history.filter(entry => Number.isFinite(entry?.time) && Number.isFinite(entry?.cost)
-            && entry.cost > 0 && entry.time <= now && now - entry.time < digestionSeconds(vars));
+            && entry.cost > 0 && entry.time <= now && now - entry.time < duration);
         const used = active.reduce((sum, entry) => sum + entry.cost, 0);
         // 飽食視覺值線性下降，實際攝取額度仍需滿設定的消化時間才歸還。
         const fullness = active.reduce((sum, entry) =>
-            sum + entry.cost * (1 - (now - entry.time) / digestionSeconds(vars)), 0);
-        const nextRecovery = active.length ? Math.min(...active.map(entry => entry.time + digestionSeconds(vars) - now)) : 0;
+            sum + entry.cost * (1 - (now - entry.time) / duration), 0);
+        const nextRecovery = active.length ? Math.min(...active.map(entry => entry.time + duration - now)) : 0;
         return {valid:true, now, used, fullness:Math.max(0, fullness), remaining:Math.max(0, INTAKE.capacity-used), active, nextRecovery};
     }
     function waitForCapacity(intake, cost) {
@@ -658,8 +660,10 @@
     }
     // 統一食用前檢查：庫存、狀態上下限、醉酒限制及攝取容量。
     function evaluate(id) {
-        const vars = state();
-        const config = get(id);
+        return evaluateWithContext(id, get(id), state());
+    }
+    // UI 共用單輪快照；真正食用仍重新讀取即時狀態。
+    function evaluateWithContext(id, config, vars, shared) {
         const item = vars?.foodstuff?.[id];
         if (!config?.enabled || !item || !Number.isFinite(Number(item.amount)) || Number(item.amount) < 1) {
             return {ok: false, message: '你翻了翻背包，發現已經沒有這個了，或是現在無法食用。', effects: []};
@@ -667,7 +671,7 @@
         if (!window.statChange || ['tiredness', 'stress', 'trauma', 'drunk', 'arousal'].some(key => typeof statChange[key] !== 'function')) {
             return {ok: false, message: '原版狀態函式尚未準備完成', effects: []};
         }
-        const before = snapshot(vars);
+        const before = shared ? copy(shared.before) : snapshot(vars);
         const effects = [];
         for (const [key, value] of Object.entries(config.effects)) {
             const handler = getHandler(key);
@@ -692,7 +696,7 @@
         if (!effects.length) {
             return {ok: false, message: '你現在似乎不需要再吃這個了，身體已經沒有更多改善的餘地。', effects: []};
         }
-        const intake = intakeState(vars);
+        const intake = shared?.intake ?? intakeState(vars);
         const cost = config.intakeCost;
         if (!intake.valid || intake.remaining < cost) return {ok:false, message:intakeReason(intake,cost,id), effects:[]};
         return {ok: true, effects, before, item, intake, cost};
@@ -835,7 +839,10 @@
         non_food: "📦"
     });
 
+    let disposeUI = null;
     function close() {
+        disposeUI?.();
+        disposeUI = null;
         document.getElementById(UI_ID)?.remove();
     }
 
@@ -844,6 +851,18 @@
         if (className) node.className = className;
         if (text !== undefined) node.textContent = text;
         return node;
+    }
+
+    // 等效沿用原版 foodstufficon / icon 的圖片建立流程，不解析 Widget 或快取 DOM。
+    function renderFoodIcon(container, id) {
+        if (!V.options.images) return;
+        const filename = window.setup.foodstuff[id]?.icon;
+        if (typeof filename !== "string" || !filename) return;
+        const name = window.normaliseFileName("tending/" + filename);
+        const img = document.createElement("img");
+        img.className = "icon";
+        img.src = "img/misc/icon/" + name;
+        container.append(img);
     }
 
     // 背包介面：食物格子、設定編輯器、狀態條及食用回饋。
@@ -1041,6 +1060,18 @@
         }
 
         let helpCleanup = null;
+        let editorDirty = false;
+        // 關閉整個背包時釋放浮層及全域事件，不刷新即將移除的介面。
+        disposeUI = () => { helpCleanup?.(); helpCleanup = null; };
+        function markEditorDirty() { editorDirty = true; }
+        function closeEditor() {
+            editor = null;
+            renderEditor();
+            if (editorDirty) {
+                editorDirty = false;
+                render();
+            }
+        }
         function renderEditor() {
             helpCleanup?.();
             helpCleanup = null;
@@ -1051,7 +1082,7 @@
                 const pane=make('section','dfe-editor');
                 const top=make('div','dfe-editor-head');
                 top.append(make('strong','','飽食階段增益設定'));
-                const exit=make('button','dfe-editor-close','×');exit.type='button';exit.onclick=()=>{editor=null;renderEditor();};
+                const exit=make('button','dfe-editor-close','×');exit.type='button';exit.onclick=()=>{closeEditor();};
                 top.append(exit);pane.append(top);
                 // 消化時間與飽食增益共用設定視窗，但不影響限時技能 Buff。
                 const digestionRow=make('div','dfe-editor-field');
@@ -1069,7 +1100,7 @@
                     const vars=state();
                     if(!vars) return;
                     vars[DIGESTION_KEY]=minutes;
-                    render();
+                    markEditorDirty();
                     message.textContent=`消化時間已設定為 ${minutes} 分鐘。`;
                 };
                 digestionRow.append(digestionSelect);
@@ -1094,7 +1125,7 @@
                 }
                 const actions=make('div','dfe-editor-actions');
                 const reset=make('button','','還原此階段');reset.type='button';reset.onclick=()=>{
-                    savePatch(SATIETY_KEY,stage.id,null);render();openEditor('satiety',stage.id);
+                    savePatch(SATIETY_KEY,stage.id,null);markEditorDirty();openEditor('satiety',stage.id);
                 };
                 const save=make('button','dfe-editor-save','儲存設定');save.type='button';save.onclick=()=>{
                     const values={};
@@ -1103,16 +1134,17 @@
                         if(!input.value.trim() || !Number.isFinite(n)||n<0||n>10000) {message.textContent='增益需介於 0～10000%。';return;}
                         values[key]=n;
                     }
-                    savePatch(SATIETY_KEY,stage.id,values);render();openEditor('satiety',stage.id);
+                    savePatch(SATIETY_KEY,stage.id,values);markEditorDirty();openEditor('satiety',stage.id);
                     message.textContent='飽食階段增益已儲存。';
                 };
                 actions.append(reset,save);pane.append(actions);modal.append(pane);editorHost.append(modal);
-                modal.onclick=e=>{if(e.target===modal){editor=null;renderEditor();}};
+                modal.onclick=e=>{if(e.target===modal){closeEditor();}};
                 return;
             }
             const isType=editor.kind==='type';
             const id=editor.id;
-            const type=isType?id:get(id)?.type;
+            const foodConfig=isType?null:get(id);
+            const type=isType?id:foodConfig?.type;
             if (!type || !TYPES[type]) { editor=null; return; }
             const vars=state() || {};
             const key=isType?TYPE_KEY:KEY;
@@ -1121,27 +1153,34 @@
             const effective=isType?{
                 effects:(()=>{const e=copy(TYPES[type].effects);applyRegisteredDefaults(null,null,type,e);mergeEffects(e,draft.effects);return e;})(),
                 intakeCost:draft.intakeCost ?? INTAKE.costs[type]
-            }:get(id);
+            }:foodConfig;
             const modal=make('div','dfe-editor-backdrop');
             const pane=make('section','dfe-editor');
             const top=make('div','dfe-editor-head');
             const editorTitle = make('strong','',isType?`類型設定：${TYPES[type].label}`:`物品設定：${displayName(id)}`);
             // 類型編輯視窗也顯示自訂狀態，不依賴玩家目前持有的食物。
-            if (isType && isTypeCustomized(type)) {
+            const typeFlags = isType ? new Map(Object.keys(TYPES).map(k=>[k,isTypeCustomized(k)])) : null;
+            if (isType && typeFlags.get(type)) {
                 editorTitle.classList.add('dfe-type-customized');
                 editorTitle.title = '此類型使用自訂設定';
             }
             top.append(editorTitle);
-            const exit=make('button','dfe-editor-close','×');exit.type='button';exit.onclick=()=>{editor=null;renderEditor();};top.append(exit);pane.append(top);
+            const exit=make('button','dfe-editor-close','×');exit.type='button';exit.onclick=()=>{closeEditor();};top.append(exit);pane.append(top);
             pane.append(make('p','dfe-editor-hint',isType?'這裡的設定會套用到此類所有食物；個別食物設定優先。':'未修改的項目會繼承類型設定與內建特殊規則。'));
             const form=make('div','dfe-editor-fields');
             // 將說明浮層掛在 document.body，避開設定視窗的 overflow 裁切。
-            const popups=[];
+            let activeHelp = null;
+            let helpFrame = null;
             const closeHelp=()=>{
-                for(const {button,popup} of popups){
-                    popup.hidden=true;
-                    button.setAttribute('aria-expanded','false');
-                }
+                if (!activeHelp) return;
+                document.removeEventListener('click',outsideHelp);
+                window.removeEventListener('resize',repositionHelp);
+                window.removeEventListener('scroll',repositionHelp,true);
+                if (helpFrame !== null) cancelAnimationFrame(helpFrame);
+                helpFrame = null;
+                activeHelp.button.setAttribute('aria-expanded','false');
+                activeHelp.popup.remove();
+                activeHelp = null;
             };
             const positionHelp=(button,popup)=>{
                 const rect=button.getBoundingClientRect();
@@ -1163,16 +1202,22 @@
                 const holder=make('span','dfe-help-holder');
                 const button=make('button','dfe-help-button','?');
                 button.type='button';button.setAttribute('aria-label','查看參數說明');button.setAttribute('aria-expanded','false');
-                const popup=make('div','dfe-help-popup dfe-help-portal');
-                popup.setAttribute('role','tooltip');popup.hidden=true;
-                for(const line of lines) popup.append(make('span','dfe-help-line',line));
-                document.body.append(popup);
-                popups.push({button,popup});
                 button.onclick=e=>{
                     e.stopPropagation();
-                    const opening=popup.hidden;
+                    const opening=activeHelp?.button !== button;
                     closeHelp();
-                    if(opening){popup.hidden=false;positionHelp(button,popup);button.setAttribute('aria-expanded','true');}
+                    if (!opening) return;
+                    // 只有實際點擊時才建立浮層及監聽器。
+                    const popup=make('div','dfe-help-popup dfe-help-portal');
+                    popup.setAttribute('role','tooltip');
+                    for(const line of lines) popup.append(make('span','dfe-help-line',line));
+                    document.body.append(popup);
+                    activeHelp={button,popup};
+                    button.setAttribute('aria-expanded','true');
+                    positionHelp(button,popup);
+                    document.addEventListener('click',outsideHelp);
+                    window.addEventListener('resize',repositionHelp);
+                    window.addEventListener('scroll',repositionHelp,true);
                 };
                 holder.append(button);return holder;
             };
@@ -1180,17 +1225,13 @@
                 if(!e.target.closest?.('.dfe-help-holder, .dfe-help-portal')) closeHelp();
             };
             const repositionHelp=()=>{
-                for(const {button,popup} of popups) if(!popup.hidden) positionHelp(button,popup);
+                if (!activeHelp || helpFrame !== null) return;
+                helpFrame=requestAnimationFrame(()=>{
+                    helpFrame=null;
+                    if(activeHelp) positionHelp(activeHelp.button,activeHelp.popup);
+                });
             };
-            document.addEventListener('click',outsideHelp);
-            window.addEventListener('resize',repositionHelp);
-            window.addEventListener('scroll',repositionHelp,true);
-            helpCleanup=()=>{
-                document.removeEventListener('click',outsideHelp);
-                window.removeEventListener('resize',repositionHelp);
-                window.removeEventListener('scroll',repositionHelp,true);
-                for(const {popup} of popups) popup.remove();
-            };
+            helpCleanup=closeHelp;
             const row=(label,control,help)=>{
                 const wrapper=make('div','dfe-editor-field');
                 const name=make('span','dfe-editor-field-name',label);
@@ -1201,10 +1242,10 @@
                 const selector=make('select','dfe-editor-input');
                 for(const [k,v] of Object.entries(TYPES)){const o=make('option','',v.label);o.value=k;selector.append(o);}
                 selector.value=type;
-                if (isTypeCustomized(type)) selector.classList.add('dfe-type-customized');
+                if (typeFlags.get(type)) selector.classList.add('dfe-type-customized');
                 // 選項本身使用文字標記，避免行動瀏覽器不支援 option 的 CSS 裝飾。
                 for (const option of selector.options) {
-                    if (isTypeCustomized(option.value)) option.textContent = `${TYPES[option.value].label} · 已自訂`;
+                    if (typeFlags.get(option.value)) option.textContent = `${TYPES[option.value].label} · 已自訂`;
                 }
                 selector.onchange=()=>openEditor('type',selector.value);row('選擇要編輯的類型',selector);
             }
@@ -1212,10 +1253,10 @@
                 const select=make('select','dfe-editor-input');
                 for(const [k,v] of Object.entries(TYPES)) {const opt=make('option','',v.label);opt.value=k;select.append(opt);}
                 select.value=effective.type;
-                select.onchange=()=>{draft.type=select.value;savePatch(KEY,id,draft);render();renderEditor();};
+                select.onchange=()=>{draft.type=select.value;savePatch(KEY,id,draft);markEditorDirty();renderEditor();};
                 row('食物分類（更改後立即套用新類型）',select);
                 const enabled=make('input');enabled.type='checkbox';enabled.checked=effective.enabled;
-                enabled.onchange=()=>{draft.enabled=enabled.checked;savePatch(KEY,id,draft);render();renderEditor();};
+                enabled.onchange=()=>{draft.enabled=enabled.checked;savePatch(KEY,id,draft);markEditorDirty();};
                 row('允許食用',enabled);
             }
             const cost=make('input','dfe-editor-input');cost.type='number';cost.min='0';cost.max=String(INTAKE.capacity);cost.step='1';cost.value=String(effective.intakeCost);
@@ -1241,7 +1282,7 @@
             form.append(make('strong','','食用效果（數值由對應效果處理）'),effects);
             pane.append(form);
             const actions=make('div','dfe-editor-actions');
-            const reset=make('button','','還原預設');reset.type='button';reset.onclick=()=>{savePatch(key,id,null);editor=null;render();renderEditor();message.textContent='已還原預設設定。';};
+            const reset=make('button','','還原預設');reset.type='button';reset.onclick=()=>{savePatch(key,id,null);markEditorDirty();closeEditor();message.textContent='已還原預設設定。';};
             const save=make('button','dfe-editor-save','儲存設定');save.type='button';save.onclick=()=>{
                 const raw=Number(cost.value);
                 if(!Number.isFinite(raw)||raw<0||raw>INTAKE.capacity){message.textContent='飽食占用必須介於 0～100。';return;}
@@ -1253,15 +1294,36 @@
                     if(!Number.isFinite(n)||n<=0||n>10000){message.textContent=`${getHandler(effectKey).label} 必須大於 0 且不超過 10000。`;return;}
                     draft.effects[effectKey]={amount:n};
                 }
-                savePatch(key,id,draft);editor=null;render();renderEditor();message.textContent='食物設定已儲存。';
+                savePatch(key,id,draft);markEditorDirty();closeEditor();message.textContent='食物設定已儲存。';
             };
             actions.append(reset,save);pane.append(actions);modal.append(pane);editorHost.append(modal);
-            modal.onclick=e=>{if(e.target===modal){editor=null;renderEditor();}};
+            modal.onclick=e=>{if(e.target===modal){closeEditor();}};
         }
         function openEditor(kind,id){editor={kind,id};renderEditor();}
-        function render() {
-            renderStatus();
-            const items = inventory();
+        // 庫存及食用資格快照僅存在於本次背包開啟期間。
+        let view = null;
+        let detailNode = null;
+        let detailButton = null;
+        function clearDetails() {
+            detailNode?.remove();
+            detailButton?.setAttribute('aria-expanded', 'false');
+            detailNode = detailButton = null;
+        }
+        function render(changes = [], reuseView = false) {
+            clearDetails();
+            if (!reuseView || !view) {
+                renderStatus(changes);
+                const vars = state();
+                const shared = {before:snapshot(vars || {}), intake:intakeState(vars)};
+                const items = inventory();
+                view = {items, eligibility:new Map(), customized:new Map(), types:new Map()};
+                for (const item of items) {
+                    view.eligibility.set(item.id, evaluateWithContext(item.id, item.config, vars, shared));
+                    view.customized.set(item.id, isFoodCustomized(item.id, item.config));
+                }
+                for (const type of Object.keys(TYPES)) view.types.set(type, isTypeCustomized(type));
+            }
+            const {items} = view;
             const grouped = new Map(Object.keys(TYPES).map(type => [type, []]));
 
             for (const item of items) {
@@ -1280,7 +1342,7 @@
             const typeSettings=make('button','dfe-tab dfe-type-settings','⚙ 類型設定');
             typeSettings.type='button';
             // 任一類型存在自訂配置時，入口也給予提示；不受背包物品限制。
-            if (Object.keys(TYPES).some(isTypeCustomized)) {
+            if ([...view.types.values()].some(Boolean)) {
                 typeSettings.classList.add('dfe-type-customized');
                 typeSettings.title = '已有自訂類型設定';
             }
@@ -1295,15 +1357,16 @@
                 const tab = make("button", "dfe-tab" + (type === activeType ? " is-active" : ""), count == null ? label : `${label} (${count})`);
                 tab.type = "button";
                 // 類別分頁與食物卡片使用相同的自訂提示樣式。
-                if (type !== "all" && isTypeCustomized(type)) {
+                if (type !== "all" && view.types.get(type)) {
                     tab.classList.add('dfe-type-customized');
                     tab.title = '此類型使用自訂設定';
                 }
                 tab.setAttribute("aria-pressed", String(type === activeType));
                 tab.addEventListener("click", () => {
+                    if (activeType === type) return;
                     activeType = type;
                     detailsId = null;
-                    render();
+                    render([], true);
                 });
                 tabs.append(tab);
             }
@@ -1322,7 +1385,7 @@
 
                 const section = make("section", "dfe-section");
                 const heading = make("h3", "dfe-section-title", `${TYPE_ICONS[type] || "🍴"} ${TYPES[type]?.label || type} (${typeItems.length})`);
-                if (isTypeCustomized(type)) {
+                if (view.types.get(type)) {
                     heading.classList.add('dfe-type-customized');
                     heading.title = '此類型使用自訂設定';
                 }
@@ -1331,23 +1394,13 @@
                 for (const item of typeItems) {
                     const card = make("article", "dfe-card");
                     // 僅在個別食物的有效設定偏離繼承預設時，顯示低調的左側細線。
-                    if (isFoodCustomized(item.id, item.config)) {
+                    if (view.customized.get(item.id)) {
                         card.classList.add('dfe-card-customized');
                         card.title = '此食物使用自訂設定';
                     }
                     const icon = make("span", "dfe-food-icon");
                     icon.setAttribute("aria-hidden", "true");
-                    // 沿用原版 <<foodstufficon>> Widget，讀取
-                    // setup.foodstuff[id].icon，並交由遊戲的 <<icon>> 解析器處理。
-                    try {
-                        if (typeof window.Wikifier !== "function") {
-                            throw new Error("SugarCube Wikifier is unavailable");
-                        }
-                        new Wikifier(icon, `<<foodstufficon ${JSON.stringify(item.id)}>>`);
-                    } catch (error) {
-                        console.warn("[FoodEffects] Vanilla food icon failed:", item.id, error);
-                        icon.textContent = "🍴";
-                    }
+                    renderFoodIcon(icon, item.id);
 
                     // 食物名稱即為食用操作；不可食用時禁用名稱，但保留設定與詳情按鈕。
                     const name = make("button", "dfe-food-name dfe-food-eat-name", displayName(item.id));
@@ -1363,11 +1416,13 @@
                     info.setAttribute("aria-label", info.title);
                     info.setAttribute("aria-expanded", String(detailsId === item.id));
                     info.addEventListener("click", () => {
-                        detailsId = detailsId === item.id ? null : item.id;
-                        render();
+                        const wasOpen = detailsId === item.id;
+                        clearDetails();
+                        detailsId = wasOpen ? null : item.id;
+                        if (!wasOpen) showDetails();
                     });
 
-                    const eligibility = evaluate(item.id);
+                    const eligibility = view.eligibility.get(item.id);
                     if (!eligibility.ok) {
                         card.classList.add('dfe-card-unavailable');
                         name.disabled = true;
@@ -1376,8 +1431,7 @@
                         name.addEventListener("click", () => {
                             const result = eat(item.id);
                             if (result.ok) detailsId = null;
-                            render();
-                            if (result.ok) renderStatus(result.changes);
+                            render(result.ok ? result.changes : []);
                             showFeedback(result);
                         });
                     }
@@ -1400,12 +1454,12 @@
                     card.append(icon, name, amount, actions);
                     grid.append(card);
 
-                    if (detailsId === item.id) {
+                    function showDetails() {
                         const details = make("div", "dfe-details");
                         details.append(make("strong", "", displayName(item.id)));
                         details.append(make("div", "dfe-detail-meta", `類型：${TYPES[type]?.label || type} · 持有：${item.amount}`));
                         const fullnessCost = item.config.intakeCost;
-                        details.append(make("div", "dfe-detail-fullness", `飽食占用：${fullnessCost} / ${INTAKE.capacity} · 60 分鐘內占用攝取額度，飽食度會逐漸下降`));
+                        details.append(make("div", "dfe-detail-fullness", `飽食占用：${fullnessCost} / ${INTAKE.capacity} · ${digestionSeconds()/60} 分鐘內占用攝取額度，飽食度會逐漸下降`));
 
                         const descriptions = visibleFoodEffects(item.id, item.config)
                             .map(describe)
@@ -1421,7 +1475,11 @@
                         // 詳細資訊只對應目前選取的食物，顯示於分類網格下方，
                         // 而不是插入每一張食物卡片內。
                         section.append(details);
+                        detailNode = details;
+                        detailButton = info;
+                        info.setAttribute("aria-expanded", "true");
                     }
+                    if (detailsId === item.id) showDetails();
                 }
 
                 section.insertBefore(heading, section.firstChild);
